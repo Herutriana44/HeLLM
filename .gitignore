@@ -1,0 +1,18 @@
+# Build artifacts
+/gateway
+/gateway.exe
+/bin/
+/out/
+
+# Runtime data (audit log, local state)
+/data/
+*.jsonl
+
+# Environment / secrets
+.env
+.env.*
+
+# Editor / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,23 @@
+# User-facing model aliases → internal model identifiers.
+aliases:
+  # Generic aliases → local models (local-first default).
+  "fast": "local:qwen2.5:7b"
+  "smart": "local:qwen2.5:32b"
+  "coder": "local:qwen2.5-coder:32b"
+  "thinker": "local:deepseek-r1:14b"
+  "tiny": "local:qwen2.5:1.5b"
+
+  # Explicit cloud aliases.
+  "gpt-4o": "cloud:openai/gpt-4o"
+  "gpt-4o-mini": "cloud:openai/gpt-4o-mini"
+  "claude-sonnet": "cloud:anthropic/claude-sonnet-4-5"
+  "claude-haiku": "cloud:anthropic/claude-haiku-3-5"
+  "gemini-flash": "cloud:google/gemini-2.0-flash"
+
+  # Pass-through local models.
+  "qwen2.5:7b": "local:qwen2.5:7b"
+  "qwen2.5:32b": "local:qwen2.5:32b"
+  "qwen2.5-coder:32b": "local:qwen2.5-coder:32b"
+  "deepseek-r1:14b": "local:deepseek-r1:14b"
+  "llama3.1:8b": "local:llama3.1:8b"
+  "llama3.3:70b": "local:llama3.3:70b"
