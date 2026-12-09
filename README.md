@@ -21,6 +21,30 @@ docker build -f build/Dockerfile -t hellm-gateway .
 docker run --rm -p 8080:8080 hellm-gateway
 ```
 
+Atau dengan Docker Compose (rekomendasi, audit log tersimpan di volume):
+
+```bash
+cp .env.example .env   # isi HELLM_ADMIN_KEY dan HELLM_JWT_SECRET
+docker compose up -d --build
+docker compose logs -f gateway
+docker compose down
+```
+
+Container listening di port 8080. Audit log disimpan di volume `hellm-data`
+(`/app/data/audit.jsonl`), sehingga tidak hilang saat container di-restart atau
+dihapus. Untuk memakai konfigurasi sendiri, mount file ke
+`/app/configs/config.yaml` dan set `HELLM_CONFIG=/app/configs/config.yaml`.
+
+Keamanan: image default memuat `configs/config.yaml` (termasuk API key demo)
+ke dalam image. Untuk production, jangan pakai kunci demo — buat config sendiri,
+mount read-only ke `/app/configs/config.yaml`, dan sediakan
+`HELLM_ADMIN_KEY`/`HELLM_JWT_SECRET` lewat secret/env aman.
+
+Catatan: base URL provider lokal (`localhost:11434`, dll.) merujuk ke dalam
+container. Jika Ollama/vLLM berjalan di host, ubah `base_url` di config menjadi
+alamat host yang dapat diakses container, mis. `http://host.docker.internal:11434/v1`
+(Linux: tambah `--add-host=host.docker.internal:host-gateway` pada `docker run`).
+
 Health check dan metrik:
 
 ```bash

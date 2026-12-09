@@ -1,0 +1,23 @@
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: build/Dockerfile
+    image: hellm-gateway:latest
+    container_name: hellm-gateway
+    ports:
+      - "${HELLM_PORT:-8080}:8080"
+    environment:
+      HELLM_SERVER_ADDR: ":8080"
+      HELLM_LOG_LEVEL: "${HELLM_LOG_LEVEL:-info}"
+      # Ganti keduanya sebelum dipakai di luar komputer lokal.
+      HELLM_ADMIN_KEY: "${HELLM_ADMIN_KEY:-dev-admin-change-me}"
+      HELLM_JWT_SECRET: "${HELLM_JWT_SECRET:-dev-jwt-secret-change-me}"
+      HELLM_CONFIG: "/app/configs/config.yaml"
+    volumes:
+      - hellm-data:/app/data
+    restart: unless-stopped
+    stop_grace_period: 35s
+
+volumes:
+  hellm-data:

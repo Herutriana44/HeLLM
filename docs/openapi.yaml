@@ -1,0 +1,1848 @@
+openapi: 3.0.3
+
+info:
+  title: HeLLM AI API Gateway
+  version: 1.0.1
+  description: |
+    Dokumentasi API untuk **HeLLM LLM API Gateway** (Go). Gateway adalah single
+    entry point ke provider lokal (local-first) dan cloud, dengan billing token
+    per workspace, MCP, RAG, agentic runtime, dan streaming SSE.
+
+    **Autentikasi**
+    - Semua endpoint di bawah `/v1`, `/gateway`, `/workspace`, `/mcp`, `/rag`,
+      `/agent`, dan `/local` memerlukan header `Authorization: Bearer <api_key>`.
+    - `X-Workspace-ID` bersifat opsional; jika diisi harus sama dengan workspace
+      milik API key (selain itu `403 forbidden`).
+    - `POST /local/models/{name}/load|unload` memerlukan `X-Admin-Key`.
+
+    **Kredensial demo** (lihat `configs/config.yaml`)
+    | Workspace | API key | Plan |
+    |---|---|---|
+    | `ws_personal` | `sk-demo-personal` | personal |
+    | `ws_org` | `sk-demo-org` | org |
+    | `ws_enterprise` | `sk-demo-enterprise` | enterprise |
+
+    **Format error** (semua endpoint kecuali `/metrics`)
+    ```json
+    {"error":{"message":"...","type":"gateway_error","code":"..."},"request_id":"req_..."}
+    ```
+
+    **Routing model**
+    - `fast`, `smart`, `coder`, `thinker`, `tiny` → alias ke model lokal.
+    - Prefix `local:` memaksa provider lokal, `cloud:` memaksa cloud.
+    - `provider/model` (mis. `openai/gpt-4o`) memilih backend eksplisit.
+    - Nama tidak dikenal → fallback cloud lalu model lokal default.
+
+    **Testing di Apidog**
+    1. Import file ini (`Import Data → OpenAPI`).
+    2. Set environment: `baseUrl = http://localhost:8080`, `apiKey = sk-demo-personal`.
+    3. Pilih security scheme `bearerAuth` (isi `{{apiKey}}`), lalu jalankan request.
+
+  contact:
+    name: HeLLM Platform
+
+servers:
+  - url: http://localhost:8080
+    description: Lokal / Docker Compose (`docker compose up -d`)
+  - url: http://gateway:8080
+    description: Nama service di dalam jaringan Docker Compose
+
+tags:
+  - name: Chat
+    description: Endpoint chat (OpenAI-compatible, Anthropic-compatible, native).
+  - name: Models
+    description: Daftar model dan alias yang tersedia.
+  - name: Workspace
+    description: Quota, usage, dan audit log per workspace.
+  - name: RAG
+    description: Upload, list, hapus dokumen dan query retrieval.
+  - name: MCP
+    description: Daftar/eksekusi tool, resource, prompt, dan sesi WebSocket.
+  - name: Agent
+    description: Agentic runtime async (ReAct loop) beserta progres SSE.
+  - name: Local Models
+    description: Status model lokal, VRAM, dan loader Ollama.
+  - name: Admin
+    description: Operasi yang memerlukan `X-Admin-Key`.
+  - name: Ops
+    description: Health check dan metrik Prometheus.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Ops]
+      operationId: getHealth
+      summary: Health check
+      description: Tidak memerlukan autentikasi. Dipakai untuk readiness/liveness probe.
+      security: []
+      responses:
+        '200':
+          description: Gateway hidup
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+              example:
+                status: ok
+                service: hellm-gateway
+                version: 1.0.1
+                time: '2026-12-09T08:00:00Z'
+
+  /metrics:
+    get:
+      tags: [Ops]
+      operationId: getMetrics
+      summary: Metrik Prometheus
+      description: Tidak memerlukan autentikasi. Format teks Prometheus (`text/plain`).
+      security: []
+      responses:
+        '200':
+          description: Exposition text
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # HELP gateway_http_requests_total Total HTTP requests
+                # TYPE gateway_http_requests_total counter
+                gateway_http_requests_total{path="/v1/chat/completions",method="POST",status="200"} 3
+
+  /v1/chat/completions:
+    post:
+      tags: [Chat]
+      operationId: createChatCompletion
+      summary: Chat OpenAI-compatible
+      description: |
+        Endpoint utama. Mendukung RAG injection (`options.enable_rag` atau
+        `rag.enabled`) dan tool calling (`tools` atau `options.enable_tools`).
+
+        Set `stream: true` untuk respons `text/event-stream`. Format chunk:
+        `data: {"id":"chatcmpl_...","object":"chat.completion.chunk",...}\n\n`
+        diakhiri `data: [DONE]`. Chunk usage dikirim sebelum chunk `finish_reason`.
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+            examples:
+              basic:
+                summary: Chat sederhana
+                value:
+                  model: fast
+                  messages:
+                    - role: user
+                      content: Halo, jelaskan local-first routing.
+              rag:
+                summary: Chat dengan RAG
+                value:
+                  model: smart
+                  messages:
+                    - role: user
+                      content: Apa isi laporan Q4?
+                  rag:
+                    enabled: true
+                    top_k: 5
+                    score_threshold: 0.25
+              stream:
+                summary: Streaming
+                value:
+                  model: fast
+                  stream: true
+                  messages:
+                    - role: user
+                      content: Tulis puisi 2 baris.
+      responses:
+        '200':
+          description: 'Completion (JSON) atau stream SSE bila `stream: true`'
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+              example:
+                id: chatcmpl_1733731200000000000
+                object: chat.completion
+                created: 1733731200
+                model: qwen2.5:7b
+                provider: ollama
+                choices:
+                  - index: 0
+                    message:
+                      role: assistant
+                      content: Local-first berarti request dilayani model lokal lebih dulu.
+                    finish_reason: stop
+                usage:
+                  prompt_tokens: 24
+                  completion_tokens: 18
+                  total_tokens: 42
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1733731200,"model":"qwen2.5:7b","choices":[{"index":0,"delta":{"content":"Local"},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1733731200,"model":"qwen2.5:7b","choices":[],"usage":{"prompt_tokens":24,"completion_tokens":18,"total_tokens":42}}
+
+                data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1733731200,"model":"qwen2.5:7b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: [DONE]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+        '504':
+          $ref: '#/components/responses/ProviderTimeout'
+
+  /v1/messages:
+    post:
+      tags: [Chat]
+      operationId: createAnthropicMessage
+      summary: Chat Anthropic-compatible
+      description: |
+        Menerima format Anthropic Messages (`system` terpisah, `max_tokens`
+        wajib secara praktik) dan mengembalikan format Anthropic. `stream: true`
+        menghasilkan event SSE `message_start`, `content_block_delta`,
+        `message_delta`, `message_stop`.
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnthropicRequest'
+            example:
+              model: claude-sonnet
+              system: Anda asisten ringkas.
+              max_tokens: 512
+              stream: false
+              messages:
+                - role: user
+                  content: Ringkas PRD jadi 3 poin.
+      responses:
+        '200':
+          description: Pesan Anthropic atau stream SSE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnthropicResponse'
+              example:
+                id: msg_1733731200000000000
+                type: message
+                role: assistant
+                model: qwen2.5:32b
+                content:
+                  - type: text
+                    text: '1) Unified endpoint. 2) Billing per workspace. 3) Local-first.'
+                stop_reason: end_turn
+                stop_sequence: null
+                usage:
+                  input_tokens: 40
+                  output_tokens: 25
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /gateway/chat:
+    post:
+      tags: [Chat]
+      operationId: createNativeChat
+      summary: Chat format native HeLLM
+      description: |
+        Sama seperti `/v1/chat/completions` tetapi mengembalikan objek
+        `LLMResponse` apa adanya (selalu JSON, tanpa streaming).
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+      responses:
+        '200':
+          description: Respons native
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /v1/models:
+    get:
+      tags: [Models]
+      operationId: listModels
+      summary: Daftar model dan alias
+      description: Mengembalikan model dari semua backend plus alias terdaftar.
+      responses:
+        '200':
+          description: Daftar model
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+              example:
+                object: list
+                data:
+                  - id: qwen2.5:7b
+                    object: model
+                    owned_by: ollama
+                    provider: ollama
+                    local: true
+                  - id: gpt-4o
+                    object: model
+                    owned_by: openai
+                    provider: openai
+                    local: false
+                  - id: fast
+                    object: model
+                    owned_by: hellm-alias
+                    alias: local:qwen2.5:7b
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /workspace/quota:
+    get:
+      tags: [Workspace]
+      operationId: getQuota
+      summary: Quota token workspace
+      description: |
+        Siklus 7 hari. `token_limit = 0` berarti unlimited (enterprise) dan
+        `remaining = -1`.
+      responses:
+        '200':
+          description: Quota saat ini
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceQuota'
+              example:
+                workspace_id: ws_personal
+                plan_type: personal
+                token_limit: 10000000
+                token_used: 1240
+                cycle_start: '2026-12-08T00:00:00Z'
+                cycle_end: '2026-12-15T00:00:00Z'
+                last_updated: '2026-12-09T08:10:00Z'
+                requests: 3
+                by_model:
+                  qwen2.5:7b: 1240
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /workspace/usage:
+    get:
+      tags: [Workspace]
+      operationId: getUsage
+      summary: Laporan pemakaian
+      responses:
+        '200':
+          description: Ringkasan usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /workspace/audit:
+    get:
+      tags: [Workspace]
+      operationId: getAuditLog
+      summary: Audit log workspace
+      description: Diambil dari audit log append-only (JSONL) dan difilter per workspace.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 100
+          description: Jumlah record terakhir yang diambil.
+      responses:
+        '200':
+          description: Daftar record audit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace_id:
+                    type: string
+                  records:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuditRecord'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /rag/documents/upload:
+    post:
+      tags: [RAG]
+      operationId: uploadDocument
+      summary: Upload dokumen ke workspace
+      description: |
+        Multipart form. Field `file` wajib. Ukuran dibatasi `rag.max_document_bytes`
+        (default 32 MB) — melebihi batas menghasilkan `413`. Dokumen diparsing
+        Docling bila tersedia, lalu di-chunk dan di-embed.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                title:
+                  type: string
+                  example: Laporan Q4
+                tags:
+                  type: string
+                  description: Daftar tag dipisah koma (boleh diulang sebagai field).
+                  example: finance,internal
+      responses:
+        '201':
+          description: Dokumen terindeks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+              example:
+                id: doc_ab12cd34
+                workspace_id: ws_personal
+                title: Laporan Q4
+                filename: laporan.pdf
+                content_type: application/pdf
+                tags: [finance, internal]
+                chunks: 24
+                tokens: 5120
+                created_at: '2026-12-09T08:20:00Z'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Dokumen melebihi batas ukuran
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /rag/documents:
+    get:
+      tags: [RAG]
+      operationId: listDocuments
+      summary: List dokumen workspace
+      responses:
+        '200':
+          description: Dokumen milik workspace
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace_id:
+                    type: string
+                  documents:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Document'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /rag/documents/{doc_id}:
+    delete:
+      tags: [RAG]
+      operationId: deleteDocument
+      summary: Hapus dokumen
+      parameters:
+        - name: doc_id
+          in: path
+          required: true
+          schema:
+            type: string
+          example: doc_ab12cd34
+      responses:
+        '200':
+          description: Dokumen dihapus
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  document_id:
+                    type: string
+                  deleted:
+                    type: boolean
+              example:
+                document_id: doc_ab12cd34
+                deleted: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /rag/query:
+    post:
+      tags: [RAG]
+      operationId: queryRAG
+      summary: Query retrieval tanpa chat
+      description: Mengembalikan chunk teratas dan teks konteks yang siap di-inject.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RagQueryRequest'
+            example:
+              query: isi laporan Q4
+              top_k: 5
+              score_threshold: 0.25
+      responses:
+        '200':
+          description: Hasil retrieval
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RagQueryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/tools/list:
+    post:
+      tags: [MCP]
+      operationId: listMCPTools
+      summary: List tool yang tersedia
+      description: |
+        Tool built-in meliputi `hellm.billing.check_quota`,
+        `hellm.billing.usage_summary`, `hellm.rag.query`,
+        `hellm.workspace.get_context`, `hellm.tools.list`, `web_search`,
+        plus tool dari MCP server eksternal yang terdaftar untuk workspace.
+      responses:
+        '200':
+          description: Katalog tool
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace_id:
+                    type: string
+                  tools:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MCPTool'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/tools/call:
+    post:
+      tags: [MCP]
+      operationId: callMCPTool
+      summary: Eksekusi tool MCP
+      description: |
+        `workspace_id` selalu di-inject dari kredensial (tenant isolation).
+        `tool` dan `name` sama-sama diterima; `params` dan `arguments` juga.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPToolCallRequest'
+            example:
+              tool: hellm.billing.check_quota
+              params: {}
+      responses:
+        '200':
+          description: Hasil eksekusi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tool:
+                    type: string
+                  result:
+                    description: Nilai bebas dari tool.
+              example:
+                tool: hellm.billing.check_quota
+                result:
+                  workspace_id: ws_personal
+                  plan_type: personal
+                  token_limit: 10000000
+                  token_used: 1240
+                  remaining: 9998760
+        '400':
+          description: Tool tidak dikenal / argumen salah (`tool_error`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/resources:
+    get:
+      tags: [MCP]
+      operationId: listMCPResources
+      summary: List resource MCP (dokumen RAG)
+      responses:
+        '200':
+          description: Daftar resource
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  resources:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/MCPResource'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/prompts/get:
+    post:
+      tags: [MCP]
+      operationId: getMCPPrompt
+      summary: Ambil template prompt
+      description: Tanpa `name`, mengembalikan seluruh daftar prompt. Tersedia `rag_answer` dan `summarize`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  enum: [rag_answer, summarize]
+      responses:
+        '200':
+          description: Satu prompt atau daftar prompt
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MCPPrompt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /mcp/stream:
+    get:
+      tags: [MCP]
+      operationId: openMCPStream
+      summary: Sesi MCP via WebSocket
+      description: |
+        Upgrade ke WebSocket. Kirim JSON-RPC (`tools/list`, `tools/call`, `ping`)
+        atau langsung `{"tool":"...","params":{}}`. Server mengirim heartbeat
+        setiap 30 detik. Autentikasi tetap lewat header `Authorization`.
+      responses:
+        '101':
+          description: Switching Protocols (WebSocket)
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /agent/run:
+    post:
+      tags: [Agent]
+      operationId: runAgentTask
+      summary: Submit agentic task (async)
+      description: |
+        Quota direservasi `max_iterations × max_tokens_per_step` sebelum task
+        berjalan, lalu di-settle dengan token aktual saat selesai.
+        Respons `202` berisi snapshot task (`status: queued`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentTaskRequest'
+            example:
+              goal: Rangkum dokumen terbaru
+              config:
+                max_iterations: 5
+                max_tokens_per_step: 2000
+                model: fast
+      responses:
+        '202':
+          description: Task diterima
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /agent/status/{task_id}:
+    get:
+      tags: [Agent]
+      operationId: getAgentStatus
+      summary: Status task
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Snapshot task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /agent/result/{task_id}:
+    get:
+      tags: [Agent]
+      operationId: getAgentResult
+      summary: Hasil task
+      description: Mengembalikan `409 task_not_finished` selama status `queued`/`running`.
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Hasil akhir
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResult'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Task belum selesai
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /agent/cancel/{task_id}:
+    delete:
+      tags: [Agent]
+      operationId: cancelAgentTask
+      summary: Batalkan task
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Task dibatalkan atau sudah selesai
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  task_id:
+                    type: string
+                  status:
+                    type: string
+                    example: cancelling
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /agent/stream/{task_id}:
+    get:
+      tags: [Agent]
+      operationId: streamAgentTask
+      summary: Stream progres task (SSE)
+      description: |
+        Event: `task_start`, `step_start`, `step_result`, lalu
+        `task_complete` / `task_error`. Event historis di-replay untuk task yang
+        sudah berjalan.
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Event SSE
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                data: {"type":"task_start","task_id":"task_1a2b","timestamp":"2026-12-09T08:30:00Z"}
+
+                data: {"type":"step_start","task_id":"task_1a2b","step":{"index":1,"action":"hellm.rag.query","args":{"query":"laporan"}},"timestamp":"2026-12-09T08:30:01Z"}
+
+                data: {"type":"step_result","task_id":"task_1a2b","step":{"index":1,"action":"hellm.rag.query","observation":"...","tokens_used":320},"timestamp":"2026-12-09T08:30:02Z"}
+
+                data: {"type":"task_complete","task_id":"task_1a2b","result":"Ringkasan...","total_steps":1,"total_tokens":420,"timestamp":"2026-12-09T08:30:03Z"}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /local/models:
+    get:
+      tags: [Local Models]
+      operationId: listLocalModels
+      summary: Daftar model lokal
+      description: Menggabungkan model terkonfigurasi dengan tag/running model Ollama.
+      responses:
+        '200':
+          description: Daftar model lokal
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  object:
+                    type: string
+                    example: list
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LocalModel'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /local/models/{name}/health:
+    get:
+      tags: [Local Models]
+      operationId: getLocalModelHealth
+      summary: Health model lokal
+      description: Mengembalikan `503` bila model tidak bisa di-resolve.
+      parameters:
+        - $ref: '#/components/parameters/ModelName'
+      responses:
+        '200':
+          description: Status model
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LocalModelHealth'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: Model lokal tidak tersedia
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model:
+                    type: string
+                  status:
+                    type: string
+                    example: unavailable
+                  error:
+                    type: string
+
+  /local/gpu/stats:
+    get:
+      tags: [Local Models]
+      operationId: getGPUStats
+      summary: Statistik VRAM/GPU
+      description: Diteruskan dari admin API Ollama. `503` bila provider `ollama` tidak dikonfigurasi.
+      responses:
+        '200':
+          description: Statistik GPU
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /local/models/{name}/load:
+    post:
+      tags: [Admin, Local Models]
+      operationId: loadLocalModel
+      summary: Load model ke VRAM (admin)
+      description: Memerlukan `X-Admin-Key` di samping Bearer API key.
+      security:
+        - bearerAuth: []
+          adminKey: []
+      parameters:
+        - $ref: '#/components/parameters/ModelName'
+      responses:
+        '200':
+          description: Model dimuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model:
+                    type: string
+                  status:
+                    type: string
+                    example: loaded
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /local/models/{name}/unload:
+    post:
+      tags: [Admin, Local Models]
+      operationId: unloadLocalModel
+      summary: Unload model dari VRAM (admin)
+      description: Memerlukan `X-Admin-Key` di samping Bearer API key.
+      security:
+        - bearerAuth: []
+          adminKey: []
+      parameters:
+        - $ref: '#/components/parameters/ModelName'
+      responses:
+        '200':
+          description: Model di-unload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  model:
+                    type: string
+                  status:
+                    type: string
+                    example: unloaded
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 'API key workspace, mis. `sk-demo-personal`. Dikirim sebagai `Authorization: Bearer <api_key>`. JWT HS256 dari Auth Service juga diterima.'
+    adminKey:
+      type: apiKey
+      in: header
+      name: X-Admin-Key
+      description: Kunci admin untuk operasi load/unload model.
+
+  parameters:
+    WorkspaceID:
+      name: X-Workspace-ID
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Opsional. Jika diisi harus sama dengan workspace milik API key.
+      example: ws_personal
+    TaskID:
+      name: task_id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: task_1a2b3c4d5e6f7788
+    ModelName:
+      name: name
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Nama model lokal (URL-encoded bila mengandung `:`).
+      example: qwen2.5%3A7b
+
+  headers:
+    XRequestID:
+      description: ID request yang dipakai di log dan audit.
+      schema:
+        type: string
+      example: req_9f8e7d6c5b4a32100f1e2d3c
+
+  responses:
+    BadRequest:
+      description: Request malformed (`invalid_request`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: request malformed
+              type: gateway_error
+              code: invalid_request
+            request_id: req_9f8e7d6c5b4a32100f1e2d3c
+    Unauthorized:
+      description: API key tidak valid (`unauthorized`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: API key invalid
+              type: gateway_error
+              code: unauthorized
+    Forbidden:
+      description: Workspace tidak cocok / butuh admin (`forbidden`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: workspace does not match API key
+              type: gateway_error
+              code: forbidden
+    NotFound:
+      description: Resource tidak ditemukan (`not_found`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooManyRequests:
+      description: Quota habis (`quota_exceeded`) atau rate limit (`rate_limited`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          examples:
+            quota:
+              value:
+                error:
+                  message: token quota exhausted
+                  type: gateway_error
+                  code: quota_exceeded
+            rate:
+              value:
+                error:
+                  message: rate limit exceeded
+                  type: gateway_error
+                  code: rate_limited
+    ProviderUnavailable:
+      description: Semua provider gagal (`provider_unavailable`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ProviderTimeout:
+      description: Provider timeout (`provider_timeout`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+          example: ok
+        service:
+          type: string
+          example: hellm-gateway
+        version:
+          type: string
+          example: 1.0.1
+        time:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              example: gateway_error
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - unauthorized
+                - forbidden
+                - not_found
+                - quota_exceeded
+                - rate_limited
+                - provider_unavailable
+                - provider_timeout
+                - tool_error
+                - task_not_finished
+                - client_closed_request
+                - internal_error
+        request_id:
+          type: string
+
+    Message:
+      type: object
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool]
+        content:
+          type: string
+        name:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+        tool_call_id:
+          type: string
+
+    ToolCall:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          example: function
+        function:
+          type: object
+          properties:
+            name:
+              type: string
+            arguments:
+              type: string
+              description: JSON-encoded arguments.
+              example: '{"query":"laporan"}'
+
+    Tool:
+      type: object
+      required: [type, function]
+      properties:
+        type:
+          type: string
+          enum: [function]
+        function:
+          type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+            description:
+              type: string
+            parameters:
+              type: object
+              description: JSON Schema parameter fungsi.
+              additionalProperties: true
+
+    ChatOptions:
+      type: object
+      properties:
+        max_tokens:
+          type: integer
+          minimum: 1
+          default: 1024
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          example: 0.7
+        enable_rag:
+          type: boolean
+          default: false
+        enable_tools:
+          type: boolean
+          description: Jika true dan `tools` kosong, katalog MCP workspace dipakai.
+          default: false
+        rag_top_k:
+          type: integer
+          minimum: 1
+          default: 5
+        rag_score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.25
+
+    RagOptions:
+      type: object
+      properties:
+        enabled:
+          type: boolean
+        top_k:
+          type: integer
+          minimum: 1
+        score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    ChatRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+          default: fast
+          description: Alias, `local:`/`cloud:` prefix, atau `provider/model`.
+          example: fast
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Message'
+        stream:
+          type: boolean
+          default: false
+        workspace_id:
+          type: string
+          description: Opsional; harus sama dengan workspace API key.
+        options:
+          $ref: '#/components/schemas/ChatOptions'
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tool'
+        max_tokens:
+          type: integer
+          minimum: 1
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        rag:
+          $ref: '#/components/schemas/RagOptions'
+
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    Citation:
+      type: object
+      properties:
+        document_id:
+          type: string
+        title:
+          type: string
+        index:
+          type: integer
+        score:
+          type: number
+          format: float
+
+    Choice:
+      type: object
+      properties:
+        index:
+          type: integer
+        message:
+          $ref: '#/components/schemas/Message'
+        finish_reason:
+          type: string
+          enum: [stop, length, tool_calls]
+          nullable: true
+
+    ChatResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          example: chatcmpl_1733731200000000000
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+          description: Model upstream yang benar-benar dipakai.
+        provider:
+          type: string
+          enum: [ollama, vllm, llamacpp, lmstudio, tabbyapi, openai, anthropic, google]
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/Choice'
+        usage:
+          $ref: '#/components/schemas/Usage'
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+
+    NativeResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        provider:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/Choice'
+        usage:
+          $ref: '#/components/schemas/Usage'
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+
+    AnthropicRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+          default: fast
+        system:
+          type: string
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                type: string
+        max_tokens:
+          type: integer
+          minimum: 1
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        stream:
+          type: boolean
+          default: false
+        workspace_id:
+          type: string
+        tools:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+              input_schema:
+                type: object
+                additionalProperties: true
+
+    AnthropicContentBlock:
+      type: object
+      properties:
+        type:
+          type: string
+          enum: [text, tool_use]
+        text:
+          type: string
+        id:
+          type: string
+        name:
+          type: string
+        input:
+          type: object
+          additionalProperties: true
+
+    AnthropicResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          example: message
+        role:
+          type: string
+          example: assistant
+        model:
+          type: string
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnthropicContentBlock'
+        stop_reason:
+          type: string
+          enum: [end_turn, max_tokens, tool_use]
+        stop_sequence:
+          type: string
+          nullable: true
+        usage:
+          type: object
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+
+    ModelInfo:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: model
+        owned_by:
+          type: string
+        provider:
+          type: string
+        local:
+          type: boolean
+        alias:
+          type: string
+          description: Target internal bila entri ini adalah alias.
+
+    ModelList:
+      type: object
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelInfo'
+
+    WorkspaceQuota:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        plan_type:
+          type: string
+          enum: [personal, org, enterprise]
+        token_limit:
+          type: integer
+          format: int64
+          description: 0 = unlimited.
+        token_used:
+          type: integer
+          format: int64
+        cycle_start:
+          type: string
+          format: date-time
+        cycle_end:
+          type: string
+          format: date-time
+        last_updated:
+          type: string
+          format: date-time
+        requests:
+          type: integer
+          format: int64
+        by_model:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    UsageReport:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        plan_type:
+          type: string
+        token_limit:
+          type: integer
+          format: int64
+        token_used:
+          type: integer
+          format: int64
+        remaining:
+          type: integer
+          format: int64
+          description: '-1 untuk quota unlimited.'
+        percent_used:
+          type: number
+          format: float
+        cycle_start:
+          type: string
+          format: date-time
+        cycle_end:
+          type: string
+          format: date-time
+        requests:
+          type: integer
+          format: int64
+        by_model:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    AuditRecord:
+      type: object
+      properties:
+        request_id:
+          type: string
+        workspace_id:
+          type: string
+        model:
+          type: string
+        provider:
+          type: string
+        status:
+          type: integer
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+        latency_ms:
+          type: integer
+          format: int64
+        stream:
+          type: boolean
+        rag:
+          type: boolean
+        error:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    Document:
+      type: object
+      properties:
+        id:
+          type: string
+        workspace_id:
+          type: string
+        title:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        chunks:
+          type: integer
+        tokens:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+
+    Chunk:
+      type: object
+      properties:
+        id:
+          type: string
+        document_id:
+          type: string
+        workspace_id:
+          type: string
+        title:
+          type: string
+        index:
+          type: integer
+        text:
+          type: string
+        score:
+          type: number
+          format: float
+
+    RagQueryRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        top_k:
+          type: integer
+          minimum: 1
+          default: 5
+        score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.25
+
+    RagQueryResponse:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        query:
+          type: string
+        chunks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chunk'
+        context:
+          type: string
+          description: Konteks gabungan siap di-inject ke prompt.
+
+    MCPTool:
+      type: object
+      properties:
+        name:
+          type: string
+          example: hellm.rag.query
+        description:
+          type: string
+        input_schema:
+          type: object
+          additionalProperties: true
+
+    MCPToolCallRequest:
+      type: object
+      description: Minimal salah satu dari `tool` atau `name` harus diisi.
+      properties:
+        tool:
+          type: string
+        name:
+          type: string
+        params:
+          type: object
+          additionalProperties: true
+        arguments:
+          type: object
+          additionalProperties: true
+
+    MCPResource:
+      type: object
+      properties:
+        uri:
+          type: string
+          example: rag://ws_personal/doc_ab12cd34
+        name:
+          type: string
+        mime_type:
+          type: string
+        metadata:
+          type: object
+          properties:
+            chunks:
+              type: integer
+            tokens:
+              type: integer
+            tags:
+              type: array
+              items:
+                type: string
+
+    MCPPrompt:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        messages:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        prompts:
+          type: array
+          description: Hanya diisi saat `name` tidak dikirim.
+          items:
+            type: object
+            additionalProperties: true
+
+    AgentTaskRequest:
+      type: object
+      required: [goal]
+      properties:
+        goal:
+          type: string
+        workspace_id:
+          type: string
+          description: Diabaikan; selalu diambil dari kredensial.
+        tools:
+          type: array
+          description: Filter nama tool (cocok suffix, mis. `rag.query`).
+          items:
+            type: string
+        config:
+          type: object
+          properties:
+            max_iterations:
+              type: integer
+              minimum: 1
+              default: 10
+            max_tokens_per_step:
+              type: integer
+              minimum: 1
+              default: 2000
+            timeout_seconds:
+              type: integer
+              minimum: 1
+              default: 300
+            model:
+              type: string
+              default: fast
+
+    AgentStep:
+      type: object
+      properties:
+        index:
+          type: integer
+        action:
+          type: string
+        args:
+          type: object
+          additionalProperties: true
+        observation:
+          type: string
+        tokens_used:
+          type: integer
+        error:
+          type: string
+
+    AgentTask:
+      type: object
+      properties:
+        task_id:
+          type: string
+        workspace_id:
+          type: string
+        goal:
+          type: string
+        model:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentStep'
+        result:
+          type: string
+        total_tokens:
+          type: integer
+        total_steps:
+          type: integer
+        error:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        requested_tools:
+          type: array
+          items:
+            type: string
+
+    AgentResult:
+      type: object
+      properties:
+        task_id:
+          type: string
+        status:
+          type: string
+        result:
+          type: string
+        total_steps:
+          type: integer
+        total_tokens:
+          type: integer
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentStep'
+        error:
+          type: string
+
+    LocalModel:
+      type: object
+      properties:
+        id:
+          type: string
+        provider:
+          type: string
+        loaded:
+          type: boolean
+        size_vram_bytes:
+          type: integer
+          format: int64
+        expires_at:
+          type: string
+
+    LocalModelHealth:
+      type: object
+      properties:
+        model:
+          type: string
+        provider:
+          type: string
+        status:
+          type: string
+          example: ok
+        loaded:
+          type: boolean
+        size_vram_bytes:
+          type: integer
+          format: int64

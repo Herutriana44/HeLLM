@@ -1,0 +1,1164 @@
+openapi: 3.0.3
+
+info:
+  title: HeLLM AI API Gateway — 9Router Variant
+  version: 1.0.1
+  description: |
+    Varian dokumentasi **HeLLM Gateway** ketika upstream model dilayani oleh
+    **9Router** (open-source router, OpenAI-compatible) alih-alih provider
+    langsung (Ollama/OpenAI/Anthropic/Google).
+
+    ## Perbedaan dengan varian standar
+    Permukaan API gateway **tidak berubah** (semua path, auth, dan format
+    respons identik dengan `docs/openapi.yaml`). Yang berubah hanya backend:
+
+    | Aspek | Provider langsung | 9Router |
+    |---|---|---|
+    | Upstream | `localhost:11434`, `api.openai.com`, dst. | `http://localhost:20128/v1` |
+    | Model | `qwen2.5:7b`, `gpt-4o` | `cc/claude-sonnet-4-20250514`, `gh/gpt-4o`, `ag/gemini-2.0-flash-exp`, combo `coding`/`best`/`auto` |
+    | Fallback | Health check + `cloud_fallback` gateway | 3-tier fallback 9Router, lalu fallback gateway |
+    | Port | 8080 | 8080 (gateway) + 20128 (9Router) |
+
+    ### Konfigurasi gateway
+    ```yaml
+    providers:
+      nine_router:
+        type: openai
+        base_url: "${NINEROUTER_BASE_URL}"   # http://localhost:20128/v1
+        api_key: "${NINEROUTER_API_KEY}"     # API key dari dashboard 9Router
+        local: false
+        priority: 100
+        models:
+          - "cc/claude-sonnet-4-20250514"
+          - "cc/claude-haiku-4-20250514"
+          - "gh/gpt-4o"
+          - "ag/gemini-2.0-flash-exp"
+          - "kr/claude-sonnet-4.5"
+    routing:
+      aliases_file: "configs/model_aliases.yaml"
+      # Alias diarahkan ke model 9Router, bukan provider langsung.
+    ```
+    ```yaml
+    # configs/model_aliases.yaml
+    aliases:
+      "fast":   "cloud:nine_router/cc/claude-haiku-4-20250514"
+      "smart":  "cloud:nine_router/cc/claude-sonnet-4-20250514"
+      "coder":  "cloud:nine_router/gh/gpt-4o"
+      "vision": "cloud:nine_router/ag/gemini-2.0-flash-exp"
+      "coding": "cloud:nine_router/coding"   # combo 9Router
+    ```
+
+    ### Menjalankan 9Router
+    ```bash
+    npm install -g 9router
+    9router                      # dashboard: http://localhost:20128/dashboard
+                                 # API:      http://localhost:20128/v1
+    ```
+    Tambahkan provider + connection (API key) di dashboard, lalu verifikasi:
+    ```bash
+    curl -s localhost:20128/v1/models -H "Authorization: Bearer $NINEROUTER_API_KEY"
+    ```
+
+    ### Endpoint 9Router yang dipakai gateway
+    Gateway memanggil 9Router secara internal, jadi Anda tidak perlu memanggilnya
+    langsung. Untuk debugging, endpoint 9Router yang relevan:
+
+    | Method | Path (9Router) | Dipakai untuk |
+    |---|---|---|
+    | POST | `/v1/chat/completions` | Semua chat (termasuk `stream: true` dan tool calling) |
+    | GET | `/v1/models` | Sinkronisasi katalog model/kombo |
+    | POST | `/v1/embeddings` | Embedder RAG bila `embedder.type: openai` diarahkan ke 9Router |
+
+    ### Penamaan model 9Router
+    - `provider/model` — mis. `cc/claude-sonnet-4-20250514`, `gh/gpt-4o`.
+    - **Combo** — nama daftar model berurutan, mis. `coding`, `writing`; 9Router
+      pindah ke model berikutnya saat limit/error.
+    - **Pemilih otomatis** — `auto`, `best`, `fast`, `cheap`.
+
+    Lewat gateway, gunakan salah satu bentuk di atas sebagai `model`, atau alias
+    yang Anda definisikan sendiri. Prefix `local:`/`cloud:` tetap ditangani
+    gateway sebelum diteruskan ke 9Router.
+
+    ### Catatan billing
+    Gateway tetap menghitung dan memotong token per workspace. `usage` dari
+    9Router dipakai bila tersedia; jika tidak, gateway memakai estimasi
+    tokenizer-nya sendiri. Quota, audit, dan rate limit tidak berubah.
+
+  contact:
+    name: HeLLM Platform
+
+servers:
+  - url: http://localhost:8080
+    description: HeLLM Gateway (front door, port default)
+  - url: http://gateway:8080
+    description: Gateway via nama service Docker Compose
+
+tags:
+  - name: Chat
+    description: Chat melalui gateway → 9Router.
+  - name: Models
+    description: Katalog model hasil sinkronisasi dari 9Router.
+  - name: Workspace
+    description: Quota dan usage (tetap dihitung gateway).
+  - name: RAG
+    description: Retrieval; embedder dapat diarahkan ke 9Router.
+  - name: MCP
+    description: Tool calling (termasuk `web_search`).
+  - name: Agent
+    description: Agentic runtime di atas model 9Router.
+  - name: Ops
+    description: Health check dan metrik.
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Ops]
+      operationId: getHealth9R
+      summary: Health check gateway
+      description: Tidak memeriksa 9Router. Untuk memastikan 9Router hidup, panggil `GET /v1/models` 9Router secara langsung.
+      security: []
+      responses:
+        '200':
+          description: Gateway hidup
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+
+  /v1/chat/completions:
+    post:
+      tags: [Chat]
+      operationId: createChatCompletion9R
+      summary: Chat OpenAI-compatible (via 9Router)
+      description: |
+        Diteruskan ke `POST {NINEROUTER_BASE_URL}/chat/completions`. Streaming
+        SSE dinormalisasi ulang oleh gateway (`chat.completion.chunk`, diakhiri
+        `data: [DONE]`), sehingga formatnya tetap sama seperti varian standar.
+
+        Tool calling: kirim `tools` (format OpenAI) atau `options.enable_tools`.
+        Bila 9Router mengembalikan `tool_calls`, gateway mengeksekusi tool MCP
+        workspace lalu memanggil ulang model (maks. 5 ronde).
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+            examples:
+              directModel:
+                summary: Model 9Router langsung
+                value:
+                  model: cc/claude-sonnet-4-20250514
+                  messages:
+                    - role: user
+                      content: Jelaskan local-first routing.
+              combo:
+                summary: Combo dengan fallback otomatis
+                value:
+                  model: coding
+                  messages:
+                    - role: user
+                      content: Refactor fungsi ini agar lebih mudah dibaca.
+              aliasGateway:
+                summary: Alias gateway
+                value:
+                  model: fast
+                  messages:
+                    - role: user
+                      content: Halo.
+              stream:
+                summary: Streaming
+                value:
+                  model: best
+                  stream: true
+                  messages:
+                    - role: user
+                      content: Tulis changelog singkat.
+      responses:
+        '200':
+          description: Completion JSON atau stream SSE
+          headers:
+            X-Request-ID:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+              example:
+                id: chatcmpl_1733731200000000000
+                object: chat.completion
+                created: 1733731200
+                model: cc/claude-sonnet-4-20250514
+                provider: nine_router
+                choices:
+                  - index: 0
+                    message:
+                      role: assistant
+                      content: Local-first berarti model lokal diprioritaskan sebelum cloud.
+                    finish_reason: stop
+                usage:
+                  prompt_tokens: 21
+                  completion_tokens: 15
+                  total_tokens: 36
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1733731200,"model":"cc/claude-sonnet-4-20250514","choices":[{"index":0,"delta":{"content":"Local"},"finish_reason":null}]}
+
+                data: {"id":"chatcmpl_1","object":"chat.completion.chunk","created":1733731200,"model":"cc/claude-sonnet-4-20250514","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+                data: [DONE]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+        '504':
+          $ref: '#/components/responses/ProviderTimeout'
+
+  /v1/messages:
+    post:
+      tags: [Chat]
+      operationId: createAnthropicMessage9R
+      summary: Chat Anthropic-compatible (via 9Router)
+      description: Body Anthropic dikonversi gateway ke format OpenAI sebelum diteruskan ke 9Router, lalu respons dikonversi kembali.
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnthropicRequest'
+            example:
+              model: cc/claude-sonnet-4-20250514
+              system: Anda asisten ringkas.
+              max_tokens: 512
+              messages:
+                - role: user
+                  content: Ringkas PRD jadi 3 poin.
+      responses:
+        '200':
+          description: Pesan Anthropic atau stream SSE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnthropicResponse'
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '503':
+          $ref: '#/components/responses/ProviderUnavailable'
+
+  /v1/models:
+    get:
+      tags: [Models]
+      operationId: listModels9R
+      summary: Katalog model & kombo
+      description: |
+        Berisi model yang dikonfigurasi untuk provider `nine_router` plus alias
+        gateway. Isi katalog 9Router sendiri dapat berubah saat runtime; gateway
+        hanya menampilkan model yang terdaftar di config. Untuk katalog penuh
+        langsung dari 9Router: `GET http://localhost:20128/v1/models`.
+      responses:
+        '200':
+          description: Daftar model
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+              example:
+                object: list
+                data:
+                  - id: cc/claude-sonnet-4-20250514
+                    object: model
+                    owned_by: nine_router
+                    provider: nine_router
+                    local: false
+                  - id: cc/claude-haiku-4-20250514
+                    object: model
+                    owned_by: nine_router
+                    provider: nine_router
+                    local: false
+                  - id: coding
+                    object: model
+                    owned_by: nine_router
+                    provider: nine_router
+                    local: false
+                  - id: fast
+                    object: model
+                    owned_by: hellm-alias
+                    alias: cloud:nine_router/cc/claude-haiku-4-20250514
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /workspace/quota:
+    get:
+      tags: [Workspace]
+      operationId: getQuota9R
+      summary: Quota token workspace
+      description: Dihitung gateway, independen dari kuota/langganan provider di 9Router.
+      responses:
+        '200':
+          description: Quota saat ini
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceQuota'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /workspace/usage:
+    get:
+      tags: [Workspace]
+      operationId: getUsage9R
+      summary: Laporan pemakaian
+      description: Termasuk `by_model` per model 9Router (mis. `cc/claude-sonnet-4-20250514`).
+      responses:
+        '200':
+          description: Ringkasan usage
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UsageReport'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /rag/documents/upload:
+    post:
+      tags: [RAG]
+      operationId: uploadDocument9R
+      summary: Upload dokumen
+      description: |
+        Parsing (Docling/plain) dan chunking tetap di gateway. Embedding memakai
+        `rag.embedder`; bila `type: openai` dan `base_url` diarahkan ke 9Router,
+        gateway memanggil `POST {9ROUTER}/embeddings`.
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                title:
+                  type: string
+                tags:
+                  type: string
+                  description: Dipisah koma.
+      responses:
+        '201':
+          description: Dokumen terindeks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '413':
+          description: Dokumen melebihi batas ukuran
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /rag/query:
+    post:
+      tags: [RAG]
+      operationId: queryRAG9R
+      summary: Query retrieval
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RagQueryRequest'
+      responses:
+        '200':
+          description: Hasil retrieval
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RagQueryResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /mcp/tools/call:
+    post:
+      tags: [MCP]
+      operationId: callMCPTool9R
+      summary: Eksekusi tool MCP
+      description: Tool tetap dieksekusi gateway (built-in/eksternal), bukan oleh 9Router.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MCPToolCallRequest'
+            example:
+              tool: web_search
+              params:
+                query: 9router RTK token saving
+      responses:
+        '200':
+          description: Hasil eksekusi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  tool:
+                    type: string
+                  result: {}
+        '400':
+          description: Tool tidak dikenal / argumen salah
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /agent/run:
+    post:
+      tags: [Agent]
+      operationId: runAgentTask9R
+      summary: Submit agentic task
+      description: |
+        Loop ReAct berjalan di gateway; setiap langkah memanggil 9Router.
+        Kombo seperti `coding` atau `best` otomatis memberi fallback antar model
+        di sisi 9Router.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentTaskRequest'
+            example:
+              goal: Riset topik AI terbaru lalu ringkas jadi 5 poin.
+              config:
+                max_iterations: 8
+                max_tokens_per_step: 2000
+                model: coding
+      responses:
+        '202':
+          description: Task diterima
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTask'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+
+  /agent/status/{task_id}:
+    get:
+      tags: [Agent]
+      operationId: getAgentStatus9R
+      summary: Status task
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Snapshot task
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTask'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /agent/stream/{task_id}:
+    get:
+      tags: [Agent]
+      operationId: streamAgentTask9R
+      summary: Stream progres task (SSE)
+      parameters:
+        - $ref: '#/components/parameters/TaskID'
+      responses:
+        '200':
+          description: Event SSE (`task_start`, `step_start`, `step_result`, `task_complete`/`task_error`)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 'API key workspace HeLLM (bukan API key 9Router). 9Router key hanya dipakai gateway di sisi server.'
+
+  parameters:
+    WorkspaceID:
+      name: X-Workspace-ID
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Opsional; harus sama dengan workspace milik API key.
+      example: ws_personal
+    TaskID:
+      name: task_id
+      in: path
+      required: true
+      schema:
+        type: string
+      example: task_1a2b3c4d5e6f7788
+
+  responses:
+    BadRequest:
+      description: Request malformed (`invalid_request`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: API key tidak valid (`unauthorized`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Workspace tidak cocok (`forbidden`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource tidak ditemukan (`not_found`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooManyRequests:
+      description: Quota habis (`quota_exceeded`) atau rate limit (`rate_limited`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ProviderUnavailable:
+      description: 9Router dan provider lain tidak tersedia (`provider_unavailable`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              message: all providers unavailable
+              type: gateway_error
+              code: provider_unavailable
+            request_id: req_9f8e7d6c5b4a32100f1e2d3c
+    ProviderTimeout:
+      description: Upstream timeout (`provider_timeout`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    Health:
+      type: object
+      properties:
+        status:
+          type: string
+        service:
+          type: string
+        version:
+          type: string
+        time:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message:
+              type: string
+            type:
+              type: string
+              example: gateway_error
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - unauthorized
+                - forbidden
+                - not_found
+                - quota_exceeded
+                - rate_limited
+                - provider_unavailable
+                - provider_timeout
+                - tool_error
+                - task_not_finished
+                - internal_error
+        request_id:
+          type: string
+
+    Message:
+      type: object
+      required: [role]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool]
+        content:
+          type: string
+        name:
+          type: string
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+        tool_call_id:
+          type: string
+
+    ToolCall:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          example: function
+        function:
+          type: object
+          properties:
+            name:
+              type: string
+            arguments:
+              type: string
+
+    Tool:
+      type: object
+      required: [type, function]
+      properties:
+        type:
+          type: string
+          enum: [function]
+        function:
+          type: object
+          required: [name]
+          properties:
+            name:
+              type: string
+            description:
+              type: string
+            parameters:
+              type: object
+              additionalProperties: true
+
+    ChatOptions:
+      type: object
+      properties:
+        max_tokens:
+          type: integer
+          minimum: 1
+          default: 1024
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        enable_rag:
+          type: boolean
+        enable_tools:
+          type: boolean
+        rag_top_k:
+          type: integer
+          minimum: 1
+        rag_score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    ChatRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+          default: fast
+          description: 'Model 9Router (`provider/model`, combo, atau `auto`/`best`/`fast`/`cheap`), alias gateway, atau prefix `local:`/`cloud:`.'
+          example: cc/claude-sonnet-4-20250514
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Message'
+        stream:
+          type: boolean
+          default: false
+        workspace_id:
+          type: string
+        options:
+          $ref: '#/components/schemas/ChatOptions'
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/Tool'
+        max_tokens:
+          type: integer
+          minimum: 1
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        rag:
+          type: object
+          properties:
+            enabled:
+              type: boolean
+            top_k:
+              type: integer
+            score_threshold:
+              type: number
+
+    Usage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens]
+      properties:
+        prompt_tokens:
+          type: integer
+        completion_tokens:
+          type: integer
+        total_tokens:
+          type: integer
+
+    Citation:
+      type: object
+      properties:
+        document_id:
+          type: string
+        title:
+          type: string
+        index:
+          type: integer
+        score:
+          type: number
+          format: float
+
+    ChatResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: chat.completion
+        created:
+          type: integer
+          format: int64
+        model:
+          type: string
+        provider:
+          type: string
+          example: nine_router
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: '#/components/schemas/Message'
+              finish_reason:
+                type: string
+                enum: [stop, length, tool_calls]
+                nullable: true
+        usage:
+          $ref: '#/components/schemas/Usage'
+        citations:
+          type: array
+          items:
+            $ref: '#/components/schemas/Citation'
+
+    AnthropicRequest:
+      type: object
+      required: [messages]
+      properties:
+        model:
+          type: string
+          default: fast
+        system:
+          type: string
+        messages:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role:
+                type: string
+                enum: [user, assistant]
+              content:
+                type: string
+        max_tokens:
+          type: integer
+          minimum: 1
+        temperature:
+          type: number
+        stream:
+          type: boolean
+          default: false
+        workspace_id:
+          type: string
+        tools:
+          type: array
+          items:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+              input_schema:
+                type: object
+                additionalProperties: true
+
+    AnthropicResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        type:
+          type: string
+          example: message
+        role:
+          type: string
+        model:
+          type: string
+        content:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+                enum: [text, tool_use]
+              text:
+                type: string
+              id:
+                type: string
+              name:
+                type: string
+              input:
+                type: object
+                additionalProperties: true
+        stop_reason:
+          type: string
+          enum: [end_turn, max_tokens, tool_use]
+        stop_sequence:
+          type: string
+          nullable: true
+        usage:
+          type: object
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
+
+    ModelInfo:
+      type: object
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          example: model
+        owned_by:
+          type: string
+        provider:
+          type: string
+        local:
+          type: boolean
+        alias:
+          type: string
+
+    ModelList:
+      type: object
+      properties:
+        object:
+          type: string
+          example: list
+        data:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelInfo'
+
+    WorkspaceQuota:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        plan_type:
+          type: string
+        token_limit:
+          type: integer
+          format: int64
+        token_used:
+          type: integer
+          format: int64
+        cycle_start:
+          type: string
+          format: date-time
+        cycle_end:
+          type: string
+          format: date-time
+        last_updated:
+          type: string
+          format: date-time
+        requests:
+          type: integer
+          format: int64
+        by_model:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    UsageReport:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        plan_type:
+          type: string
+        token_limit:
+          type: integer
+          format: int64
+        token_used:
+          type: integer
+          format: int64
+        remaining:
+          type: integer
+          format: int64
+        percent_used:
+          type: number
+          format: float
+        cycle_start:
+          type: string
+          format: date-time
+        cycle_end:
+          type: string
+          format: date-time
+        requests:
+          type: integer
+          format: int64
+        by_model:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+
+    Document:
+      type: object
+      properties:
+        id:
+          type: string
+        workspace_id:
+          type: string
+        title:
+          type: string
+        filename:
+          type: string
+        content_type:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        chunks:
+          type: integer
+        tokens:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+
+    Chunk:
+      type: object
+      properties:
+        id:
+          type: string
+        document_id:
+          type: string
+        workspace_id:
+          type: string
+        title:
+          type: string
+        index:
+          type: integer
+        text:
+          type: string
+        score:
+          type: number
+          format: float
+
+    RagQueryRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+        top_k:
+          type: integer
+          minimum: 1
+          default: 5
+        score_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    RagQueryResponse:
+      type: object
+      properties:
+        workspace_id:
+          type: string
+        query:
+          type: string
+        chunks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Chunk'
+        context:
+          type: string
+
+    MCPToolCallRequest:
+      type: object
+      properties:
+        tool:
+          type: string
+        name:
+          type: string
+        params:
+          type: object
+          additionalProperties: true
+        arguments:
+          type: object
+          additionalProperties: true
+
+    AgentTaskRequest:
+      type: object
+      required: [goal]
+      properties:
+        goal:
+          type: string
+        tools:
+          type: array
+          items:
+            type: string
+        config:
+          type: object
+          properties:
+            max_iterations:
+              type: integer
+              minimum: 1
+              default: 10
+            max_tokens_per_step:
+              type: integer
+              minimum: 1
+              default: 2000
+            timeout_seconds:
+              type: integer
+              minimum: 1
+              default: 300
+            model:
+              type: string
+              description: Model 9Router atau alias gateway.
+              default: fast
+
+    AgentStep:
+      type: object
+      properties:
+        index:
+          type: integer
+        action:
+          type: string
+        args:
+          type: object
+          additionalProperties: true
+        observation:
+          type: string
+        tokens_used:
+          type: integer
+        error:
+          type: string
+
+    AgentTask:
+      type: object
+      properties:
+        task_id:
+          type: string
+        workspace_id:
+          type: string
+        goal:
+          type: string
+        model:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, completed, failed, cancelled]
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentStep'
+        result:
+          type: string
+        total_tokens:
+          type: integer
+        total_steps:
+          type: integer
+        error:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        requested_tools:
+          type: array
+          items:
+            type: string

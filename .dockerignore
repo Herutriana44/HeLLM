@@ -1,0 +1,19 @@
+# Git
+.git
+
+# Docker / editor
+.freebuff/
+.idea/
+.vscode/
+.DS_Store
+
+# Secrets
+.env
+.env.*
+
+# Data runtime (audit log) tidak ikut ke image
+data/
+*.jsonl
+
+# Test tidak dibutuhkan saat build image
+test/
