@@ -171,6 +171,8 @@ func providerName(name string) models.Provider {
 		return models.CloudAnthropic
 	case "google", "gemini":
 		return models.CloudGoogle
+	case "9router", "nine_router", "ninerouter":
+		return models.CloudNineRouter
 	default:
 		return models.Provider(strings.ToLower(name))
 	}

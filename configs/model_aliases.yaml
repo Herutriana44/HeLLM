@@ -14,6 +14,15 @@ aliases:
   "claude-haiku": "cloud:anthropic/claude-haiku-3-5"
   "gemini-flash": "cloud:google/gemini-2.0-flash"
 
+  # 9Router aliases (provider `nine_router`). Ubah "fast"/"smart"/"coder"
+  # di atas ke nilai cloud:nine_router/... bila ingin menjadikannya default.
+  "nr-fast": "cloud:nine_router/cc/claude-haiku-4-20250514"
+  "nr-smart": "cloud:nine_router/cc/claude-sonnet-4-20250514"
+  "nr-coder": "cloud:nine_router/gh/gpt-4o"
+  "nr-vision": "cloud:nine_router/ag/gemini-2.0-flash-exp"
+  "nr-auto": "cloud:nine_router/auto"
+  "coding": "cloud:nine_router/coding"
+
   # Pass-through local models.
   "qwen2.5:7b": "local:qwen2.5:7b"
   "qwen2.5:32b": "local:qwen2.5:32b"

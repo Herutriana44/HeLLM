@@ -14,9 +14,10 @@ const (
 	LocalLMStudio Provider = "lmstudio"
 	LocalTabbyAPI Provider = "tabbyapi"
 
-	CloudOpenAI    Provider = "openai"
-	CloudAnthropic Provider = "anthropic"
-	CloudGoogle    Provider = "google"
+	CloudOpenAI     Provider = "openai"
+	CloudAnthropic  Provider = "anthropic"
+	CloudGoogle     Provider = "google"
+	CloudNineRouter Provider = "nine_router"
 )
 
 // IsLocal reports whether the provider is a self-hosted runtime. Local

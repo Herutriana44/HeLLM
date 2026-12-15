@@ -4,7 +4,7 @@
 server:
   addr: ":8080"
   read_timeout_seconds: 30
-  write_timeout_seconds: 300
+  write_timeout_seconds: 900
   idle_timeout_seconds: 120
   max_body_bytes: 33554432
 
@@ -58,6 +58,8 @@ providers:
     base_url: "http://localhost:11434/v1"
     local: true
     priority: 100
+    # Model lokal lambat saat pertama dimuat ke VRAM, jadi beri waktu lebih.
+    timeout_seconds: 900
     models:
       - "qwen2.5:7b"
       - "qwen2.5:32b"
@@ -129,6 +131,26 @@ providers:
     models:
       - "gemini-2.0-flash"
       - "gemini-2.5-pro"
+
+  # 9Router — OpenAI-compatible router with provider prefixes, combos and
+  # automatic fallback. Base URL can be overridden with NINEROUTER_BASE_URL
+  # (e.g. a remote/VPS 9router) and the key with NINEROUTER_API_KEY.
+  # Model names follow 9Router syntax: "provider/model" or a combo name.
+  nine_router:
+    type: openai
+    base_url: "http://localhost:20128/v1"
+    api_key: "${NINEROUTER_API_KEY}"
+    priority: 50
+    timeout_seconds: 180
+    models:
+      - "cc/claude-sonnet-4-20250514"
+      - "cc/claude-haiku-4-20250514"
+      - "gh/gpt-4o"
+      - "ag/gemini-2.0-flash-exp"
+      - "kr/claude-sonnet-4.5"
+      - "coding"
+      - "best"
+      - "auto"
 
 routing:
   aliases_file: "configs/model_aliases.yaml"

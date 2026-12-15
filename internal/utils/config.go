@@ -204,6 +204,15 @@ func LoadConfig(path string) (*Config, error) {
 	applyEnv("mcp.search_url", &cfg.MCP.SearchURL)
 	applyEnv("mcp.search_key", &cfg.MCP.SearchKey)
 
+	// 9Router base URL uses its own NINEROUTER_* variable (not HELLM_*) so the
+	// same value can be shared with the 9router CLI and other clients.
+	if value := os.Getenv("NINEROUTER_BASE_URL"); value != "" {
+		if pc, ok := cfg.Providers["nine_router"]; ok {
+			pc.BaseURL = value
+			cfg.Providers["nine_router"] = pc
+		}
+	}
+
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err

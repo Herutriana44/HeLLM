@@ -52,6 +52,53 @@ curl localhost:8080/health
 curl localhost:8080/metrics
 ```
 
+### Menggunakan 9Router sebagai upstream
+
+[9Router](https://github.com/decolua/9router) adalah router LLM open-source
+berbasis OpenAI-compatible yang menyatukan banyak provider dengan combo dan
+fallback otomatis. Gateway memakainya lewat provider `nine_router`:
+
+```bash
+npm install -g 9router
+9router    # dashboard http://localhost:20128, API http://localhost:20128/v1
+```
+
+Tambahkan provider + koneksi API key di dashboard, salin API key dari halaman
+**Endpoint & Key**, lalu jalankan gateway:
+
+```bash
+export NINEROUTER_API_KEY=key-dari-dashboard
+export NINEROUTER_BASE_URL=http://localhost:20128/v1   # opsional, ini default
+go run ./cmd/gateway
+```
+
+Contoh model 9Router (bisa dipakai langsung atau lewat alias di
+`configs/model_aliases.yaml`):
+
+```bash
+# Alias: nr-fast, nr-smart, nr-coder, nr-vision, nr-auto, coding
+curl -s localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-personal" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"nr-smart","messages":[{"role":"user","content":"Halo"}]}'
+
+# Model 9Router langsung (prefix cloud:)
+curl -s localhost:8080/v1/chat/completions \
+  -H "Authorization: Bearer sk-demo-personal" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"cloud:nine_router/cc/claude-sonnet-4-20250514","messages":[{"role":"user","content":"Halo"}]}'
+```
+
+9Router di mesin/VPS lain cukup diarahkan lewat `NINEROUTER_BASE_URL`; API key
+tetap hanya dipakai gateway di sisi server.
+
+### Menjalankan di Google Colab / Kaggle (ngrok)
+
+Notebook `notebooks/hellm_9router_colab_kaggle.ipynb` menyiapkan Go, 9Router,
+gateway, dan tunnel ngrok dalam satu alur. Aktifkan Internet di notebook,
+isi `NGROK_AUTHTOKEN` dan kredensial 9Router, lalu jalankan sel dari atas ke
+bawah. Notebook mencetak URL publik gateway yang siap dipanggil dari mana saja.
+
 ### Kredensial demo
 
 | Workspace | API key | Plan |
@@ -158,7 +205,8 @@ curl -s localhost:8080/agent/run \
 - Environment override: `HELLM_SERVER_ADDR`, `HELLM_LOG_LEVEL`,
   `HELLM_AUTH_JWT_SECRET`, `HELLM_AUTH_ADMIN_KEY`, `HELLM_DATABASE_AUDIT_PATH`,
   `HELLM_BILLING_REMOTE_URL`, `HELLM_BILLING_REMOTE_KEY`, `HELLM_RAG_DOCLING_URL`,
-  `HELLM_MCP_SEARCH_URL`, `HELLM_MCP_SEARCH_KEY`, `HELLM_EMBEDDER_TYPE`.
+  `HELLM_MCP_SEARCH_URL`, `HELLM_MCP_SEARCH_KEY`, `HELLM_EMBEDDER_TYPE`,
+  `NINEROUTER_BASE_URL`, `NINEROUTER_API_KEY`.
 - `${VAR}` di YAML diekspansi saat load, mis. `${OPENAI_API_KEY}`.
 - Embedder `hash` dipakai bila `type` kosong agar RAG tetap jalan tanpa layanan
   eksternal; set `ollama` + `nomic-embed-text` untuk produksi.
